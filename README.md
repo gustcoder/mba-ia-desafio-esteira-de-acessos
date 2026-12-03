@@ -6,60 +6,42 @@
 
 # Esteira de acessos da Nimbus
 
-Um pedido do RH em texto livre vira **exatamente** os acessos previstos na
-política, criados **uma única vez**, com **aprovação do gestor** para o que é
-sensível. Feito com **Google ADK 2.2.0** (workflow em grafo), **Gemini** e
-**MCP**.
+Esta é a minha solução para a esteira de acessos da Nimbus. O RH escreve o
+pedido de admissão ou de desligamento em texto livre, um agente com Gemini
+entende o que foi pedido, e a partir daí o código assume: confere os dados no
+diretório, aplica a política, pede aprovação ao gestor quando há acesso
+sensível e cria (ou revoga) os acessos nos quatro sistemas, uma vez só.
 
-> O modelo lê o pedido, a política decide o acesso e o código garante que ele
-> aconteça uma vez só.
-
-## Sumário
+Foi usado o Google ADK na sua versão 2.2.0 com o workflow em grafo, Gemini para o agente e MCP para
+falar com o diretório.
 
 - [Arquitetura](#arquitetura)
 - [Garantias](#garantias)
 - [Como rodar](#como-rodar)
 
----
-
 ## Arquitetura
+
+O código fica todo no pacote `esteira/`, separado em camadas:
 
 ```text
 esteira/
-├── api/
-│   ├── app.py            FastAPI no contrato do desafio + montar_servico (raiz de composição)
-│   └── esquemas.py       Corpos de requisição
-├── servicos/             Regras, sem HTTP, SQL nem eventos do ADK
-│   ├── pedidos.py        Ciclo de vida do pedido: abrir, responder, consultar
-│   ├── conferencia.py    Confere o pedido extraído no diretório (MCP)
-│   ├── provisionamento.py Cria e revoga acessos nos sistemas
-│   └── trilha.py         Ponto único de registro da trilha
-├── repositorios/         SQLite (var/esteira.db)
-│   ├── conexao.py        Conexão e esquema
-│   ├── pedidos.py        PedidoRepository
-│   └── trilha.py         TrilhaRepository
-├── integracoes/          Mundo externo
-│   ├── diretorio.py      Cliente MCP do diretório
-│   └── sistemas.py       Clientes dos 4 sistemas: reconciliação + retentativa
-├── workflow/             Google ADK
-│   ├── grafo.py          O grafo (criar_workflow)
-│   ├── nos.py            Nós de código finos, que delegam aos serviços
-│   ├── agente.py         LlmAgent que interpreta o texto do RH (output_schema + MCP)
-│   ├── auditoria.py      Plugin do ADK que monta a trilha
-│   └── execucao.py       Adaptador do Runner: eventos do ADK → Desfecho
-├── dominio.py            Modelos Pydantic, política (dados/politica.json) e regra do e-mail
-└── config.py             Variáveis de ambiente (.env)
+├── api/            FastAPI (app.py) e os corpos de requisição (esquemas.py)
+├── servicos/       regras de negócio: pedidos, conferência, provisionamento e trilha
+├── repositorios/   acesso ao SQLite: pedidos e trilha
+├── integracoes/    clientes do diretório (MCP) e dos quatro sistemas (HTTP)
+├── workflow/       o que é do ADK: grafo, nós, agente, plugin de auditoria e execução
+├── dominio.py      modelos, política de acessos e regra do e-mail
+└── config.py       variáveis de ambiente
 ```
 
-As dependências são montadas explicitamente em `montar_servico`
-([esteira/api/app.py](esteira/api/app.py)): os repositórios recebem a conexão,
-os serviços recebem os repositórios e as integrações, e os nós do workflow
-recebem os serviços. Não há estado global.
+Os serviços não sabem nada de HTTP, SQL ou eventos do ADK. Quem liga as peças
+é a função `montar_servico`, em [esteira/api/app.py](esteira/api/app.py): ela
+abre o banco, cria os repositórios, os serviços e o workflow, e entrega tudo
+pronto para a API. O pacote `nimbus/` não é importado em lugar nenhum. Os
+sistemas são chamados por HTTP e o diretório só pelo MCP, como se fossem
+serviços de verdade.
 
-O pacote `nimbus/` não é importado em lugar nenhum: os sistemas são
-chamados por HTTP e o diretório só por MCP.
-
-### O grafo do workflow
+### O grafo
 
 ```mermaid
 flowchart TD
@@ -80,167 +62,240 @@ flowchart TD
     juntar_desligamento --> concluir
 ```
 
-O grafo é montado em `criar_workflow` ([esteira/workflow/grafo.py](esteira/workflow/grafo.py)), e os nós de código ficam em `NosDoWorkflow` ([esteira/workflow/nos.py](esteira/workflow/nos.py)). Os nós de provisionamento e revogação são gerados por sistema, a partir dos métodos `provisionar` e `revogar` com `functools.partial`.
+O grafo é montado em `criar_workflow`
+([esteira/workflow/grafo.py](esteira/workflow/grafo.py)) e os nós de código
+estão em `NosDoWorkflow` ([esteira/workflow/nos.py](esteira/workflow/nos.py)).
+Os nós são finos: cada um só traduz a entrada do grafo para uma chamada de
+serviço.
 
-| Nó | Tipo | O que faz e por quê |
-|---|---|---|
-| `receber_pedido` | `FunctionNode` | Guarda o texto original no estado da sessão e monta a entrada do agente. Assim o texto original não se perde nas voltas do laço de perguntas. |
-| `interpretar_pedido` | `LlmAgent` (Gemini) | **Único ponto com modelo.** Transforma o texto em `PedidoExtraido` (tipo, pessoa, time, cargo, nível) com `output_schema`, usando as ferramentas MCP do diretório (`consultar_time`, `listar_cargos`...) para chegar aos ids oficiais ("engenheira de software plena" → `engenheiro-de-software`/`pleno`). Ele só *extrai*: um campo ausente fica nulo e um valor que não existe volta como escrito. |
-| `conferir_pedido` | `FunctionNode` + cliente MCP | Confere **por código, pelo MCP**, tudo o que o agente devolveu: time (`consultar_time`), cargo e nível (`listar_cargos`) e, no desligamento, a pessoa (`consultar_colaborador`). Gera o e-mail pela regra 3 e escolhe a rota: `perguntar`, `admissao`, `desligamento` ou `reinterpretar` (quando o modelo devolve vazio). Não confio na conferência feita pelo modelo: ela é refeita aqui. |
-| `perguntar_ao_rh` | `FunctionNode` com `RequestInput` | Pausa o pedido com uma pendência `dado_faltante`. Quando o RH responde, a resposta entra no histórico e o fluxo volta ao agente, então dá para perguntar quantas vezes for preciso (por exemplo, "Jurídico" → nova pergunta). |
-| `planejar_acessos` | `FunctionNode` | Aplica `dados/politica.json` ao time e ao nível (`calcular_acessos`). A lista de acessos nasce aqui, em código. |
-| `provisionar_{email,github,chat,nuvem}` | 4 `FunctionNode` em paralelo | Cada um cria os acessos **não sensíveis** do seu sistema. São ramos irmãos do grafo, então rodam ao mesmo tempo. |
-| `pedir_aprovacao` | `FunctionNode` com `RequestInput` | Ramo irmão dos quatro acima. Se há acessos sensíveis, pausa **só este ramo** com uma pendência `aprovacao` que traz o gestor do time e os acessos em questão. Sem sensíveis, segue direto. |
-| `provisionar_sensiveis` | `FunctionNode` | Só cria os sensíveis se a decisão foi `aprovado`. GitHub e nuvem vão em paralelo (`asyncio.gather`). |
-| `revogar_{email,github,chat,nuvem}` | 4 `FunctionNode` em paralelo | Desligamento: cada um varre o seu sistema e remove tudo o que é da pessoa. |
-| `juntar_admissao` / `juntar_desligamento` | `JoinNode` | Esperam **todos** os ramos terminarem. |
-| `concluir` | `FunctionNode` | Consolida os acessos criados e revogados. É o único nó terminal. |
+O pedido começa em `receber_pedido`, que guarda o texto original no estado da
+sessão. Assim ele não se perde quando o fluxo volta ao agente depois de uma
+pergunta ao RH.
 
-**Fora do grafo:**
+`interpretar_pedido` é o único lugar onde entra um modelo. É um `LlmAgent` com
+`output_schema` que devolve tipo, pessoa, time, cargo e nível. Ele usa as
+ferramentas MCP do diretório para chegar aos ids oficiais (por exemplo,
+"engenheira de software plena" vira `engenheiro-de-software` e `pleno`). Na
+instrução, o agente é proibido de inventar: se o texto não traz um dado, o
+campo volta nulo, e se cita um time que não existe, o nome volta do jeito que
+o RH escreveu.
 
-- `ExecutorWorkflow` ([esteira/workflow/execucao.py](esteira/workflow/execucao.py)) usa o `Runner` com `App` e `SqliteSessionService`, de modo que cada pedido é uma sessão do ADK. Ele traduz os eventos num `Desfecho` (pedido conferido, acessos, pendência, erro), que o `PedidoService` aplica ao agregado `Pedido`.
-- Uma chamada à API devolve quando o Runner termina, seja porque o pedido concluiu, seja porque ele parou em um `RequestInput`.
-- A resposta a uma pendência volta ao Runner como `FunctionResponse` com o id da pendência. O ADK reconstrói o grafo a partir dos eventos gravados e retoma só o nó que esperava, sem reexecutar os que já tinham concluído.
+`conferir_pedido` não confia no agente e refaz a conferência por código,
+também pelo MCP: time, cargo, nível e, no desligamento, se a pessoa existe e
+está ativa. É aqui que o e-mail é gerado. O nó escolhe a rota seguinte: se
+faltar algo ou algo não existir, vai para `perguntar_ao_rh`, que pausa o
+pedido com uma pendência e, quando o RH responde, devolve o fluxo ao agente
+com a conversa toda. Por isso dá para perguntar quantas vezes for preciso
+(primeiro "Jurídico", que não existe; depois "Dados"). Se o modelo devolver
+uma resposta vazia, o que às vezes acontece depois de chamar ferramentas, o
+nó manda o pedido de volta ao agente e desiste na terceira vez.
 
-### Escolhas e limitações do framework (e como contornei)
+Na admissão, `planejar_acessos` aplica a política e monta a lista de acessos.
+Daí o grafo se abre em cinco ramos paralelos: um nó de provisionamento por
+sistema, que cria os acessos comuns, e `pedir_aprovacao`, que pausa só o
+próprio ramo enquanto o gestor não responde. Depois da resposta,
+`provisionar_sensiveis` cria os sensíveis se o gestor aprovou, ou não faz
+nada se ele recusou. No desligamento, o grafo abre quatro ramos de revogação,
+um por sistema. Nos dois casos, um `JoinNode` espera todos os ramos e
+`concluir` junta o resultado.
 
-- **Modelos:** um para validar e outro para desenvolver, escolhidos por `ESTEIRA_PERFIL` ([esteira/config.py](esteira/config.py)).
-  - A cota gratuita do Gemini é diária e **por modelo**: desenvolver com o mesmo modelo da validação pode esgotar a cota no meio do fluxo do avaliador. Uma única `GOOGLE_API_KEY` serve aos dois modelos.
-  - `validacao` (padrão) usa `ESTEIRA_MODELO_VALIDACAO`, que vem como `gemini-2.5-flash`. Ele equilibra latência, cota gratuita e acerto ao usar ferramentas com saída estruturada.
-  - `desenvolvimento` usa `ESTEIRA_MODELO_DESENVOLVIMENTO`, que vem como `gemini-2.5-flash-lite`: mais barato, para gastar a cota dele nas iterações.
-  - Modelos menores trocam cargo e nível. Mesmo assim, o pior que podem fazer aqui é gerar uma pergunta ao RH, porque o código confere tudo no diretório.
-  - A API mostra o perfil e o modelo em uso ao subir.
-- **Resposta vazia do modelo depois de chamar ferramenta:** acontece de vez em quando. `conferir_pedido` trata saída vazia com a rota `reinterpretar`, um laço condicional de volta ao agente, e desiste depois de 3 respostas vazias.
-- **A saída do agente não chega ao plugin como saída de nó:** o Runner limpa `event.output` quando a mensagem do modelo já é a saída. O plugin lê o pedido extraído do texto da resposta do modelo (`pedido_extraido_pelo_agente`), e o pedido conferido chega como saída do nó de código `conferir_pedido` (`pedido_conferido`).
-- **`RetryConfig` do ADK repete o nó inteiro, e a contagem não persiste entre retomadas.** Preferi a retentativa por operação, dentro do cliente HTTP (`Transporte.com_retentativa`). Assim cada canal ou papel tem as suas 5 tentativas e cada tentativa aparece na trilha.
-- **Responder uma pausa fora do `adk web`:** usei o mesmo formato do ADK, `create_request_input_response(interrupt_id, resposta)`, dentro de um `types.Content` enviado ao `runner.run_async`. O Runner descobre a invocação pausada pelo id.
-- **Ids de pendência estáveis:** um nó com `rerun_on_resume=True` roda de novo do zero na retomada. Por isso o id da pendência é derivado do `run_id` do nó (`dado_faltante-1`, `aprovacao-1`), e não de um UUID aleatório.
+Fora do grafo, `ExecutorWorkflow`
+([esteira/workflow/execucao.py](esteira/workflow/execucao.py)) conversa com o
+`Runner` do ADK. Cada pedido é uma sessão guardada em SQLite pelo
+`SqliteSessionService`. Uma chamada à API só devolve quando o Runner termina,
+seja porque o pedido concluiu, seja porque parou esperando alguém. A resposta
+a uma pendência volta ao Runner como `FunctionResponse` com o id dela, e o ADK
+retoma só o nó que estava esperando, sem rodar de novo o que já tinha
+terminado.
 
----
+### Escolhas e o que foi necessário contornar no ADK
+
+**Dois modelos.** A cota gratuita do Gemini é diária e por modelo. Se usássemos o mesmo modelo da validação, corria o risco de chegar na
+correção sem cota. Por isso `ESTEIRA_PERFIL` escolhe entre o modelo de
+validação (`gemini-2.5-flash`, o padrão) e o de desenvolvimento
+(`gemini-2.5-flash-lite`). A mesma chave serve para os dois. Escolhi o flash
+para validar porque, nos meus testes, ele usou bem as ferramentas junto com a
+saída estruturada sem demorar demais. Modelos menores às vezes trocam cargo e
+nível, mas aqui o pior que isso causa é uma pergunta a mais para o RH, já que
+o código confere tudo no diretório.
+
+**A saída do agente não chega ao plugin.** O Runner limpa o `event.output`
+quando a mensagem do modelo já é a saída do nó, então o plugin de auditoria
+não enxerga o pedido extraído como saída de nó. Resolvi lendo o texto da
+resposta do modelo no plugin e, além disso, registrando o pedido já conferido,
+que sai de um nó de código.
+
+**Retentativa por operação, não por nó.** O `RetryConfig` do ADK repete o nó
+inteiro, e a contagem de tentativas não sobrevive a uma retomada. Preferi
+repetir cada operação dentro do cliente HTTP: cada canal ou papel tem as suas
+cinco tentativas, e cada tentativa aparece na trilha.
+
+**Responder uma pausa fora do `adk web`.** Usei o mesmo formato que o ADK usa
+internamente (`create_request_input_response`) e envio a resposta ao
+`runner.run_async`. O Runner encontra a execução pausada pelo id da pendência.
+
+**Ids de pendência previsíveis.** Um nó com `rerun_on_resume=True` roda de
+novo desde o início quando é retomado. Se o id da pendência fosse um UUID
+aleatório, ele mudaria a cada vez. Por isso o id vem do `run_id` do nó
+(`dado_faltante-1`, `aprovacao-1`).
 
 ## Garantias
 
 ### 1. Quem decide o acesso é a política
 
-- **Onde:** `calcular_acessos` em [esteira/dominio.py](esteira/dominio.py), chamado só por `ProvisionamentoService.planejar` ([esteira/servicos/provisionamento.py](esteira/servicos/provisionamento.py)), a partir do nó `planejar_acessos`.
+A lista de acessos é calculada por `calcular_acessos`, em
+[esteira/dominio.py](esteira/dominio.py), somando os três blocos de
+`dados/politica.json`:
 
-  ```python
-  camadas = (politica.get("todos", {}), politica["por_time"][time], politica["por_nivel"][nivel])
-  ```
+```python
+camadas = (politica.get("todos", {}), politica["por_time"][time], politica["por_nivel"][nivel])
+```
 
-- **Por que não depende do modelo:**
-  - O agente devolve apenas tipo, pessoa, time, cargo e nível, e não existe campo de acesso no `PedidoExtraido`.
-  - Time, cargo e nível ainda são conferidos por código no diretório, via MCP (`ConferenciaService`, em [esteira/servicos/conferencia.py](esteira/servicos/conferencia.py)), antes de chegar à política.
-  - A lista de acessos é a soma `todos + por_time[time] + por_nivel[nivel]`, lida de `dados/politica.json`, e os provisionadores só executam o plano que sai de `planejar_acessos`.
+Essa função só é chamada por `ProvisionamentoService.planejar`
+([esteira/servicos/provisionamento.py](esteira/servicos/provisionamento.py)),
+a partir do nó `planejar_acessos`. O modelo não tem como interferir: o
+`PedidoExtraido` que ele devolve nem tem campo de acesso, só tipo, pessoa,
+time, cargo e nível. E mesmo esses passam pelo `ConferenciaService`
+([esteira/servicos/conferencia.py](esteira/servicos/conferencia.py)) antes de
+chegar à política. Os nós de provisionamento só executam o plano que sai
+dali.
 
 ### 2. Nada sensível sem o gestor
 
-- **Onde:**
-  - `pedir_aprovacao` e `provisionar_sensiveis` em [esteira/workflow/nos.py](esteira/workflow/nos.py);
-  - as arestas `(planejar, (*provisionar, aprovacao))` e `(aprovacao, sensiveis)` em `criar_workflow` ([esteira/workflow/grafo.py](esteira/workflow/grafo.py));
-  - a retomada em `PedidoService.responder` ([esteira/servicos/pedidos.py](esteira/servicos/pedidos.py)).
-- **Por que não depende do modelo:**
-  - Ser sensível é um dado da política (`sensiveis`).
-  - Os provisionadores dos quatro sistemas pegam só `_acessos(plano, sensiveis=False)`.
-  - Só `provisionar_sensiveis` cria sensíveis, e ele roda **depois** de `pedir_aprovacao`, que só termina com a resposta do gestor (`{"aprovado": true}` vira `aprovado`; qualquer outra coisa, `recusado`).
-- **A admissão não para:** a aprovação é um ramo irmão dos quatro provisionadores, e um `RequestInput` pausa só o próprio ramo.
-- **A pendência diz quem é o gestor:** ela traz o gestor do time, vindo de `consultar_time` pelo MCP.
-- **Sobrevive a reinício:** a pausa fica gravada nas sessões SQLite do ADK (`var/esteira-sessoes-adk.db`). Responder de novo a mesma pendência devolve `409`, porque `responder` só aceita o id da pendência que está aberta e a apaga antes de retomar.
+O que é sensível vem da própria política. Os quatro nós de provisionamento
+pegam só os acessos comuns
+(`_acessos(node_input, sensiveis=False)`, em
+[esteira/workflow/nos.py](esteira/workflow/nos.py)). O único nó que cria
+sensíveis é `provisionar_sensiveis`, e ele vem depois de `pedir_aprovacao`
+no grafo ([esteira/workflow/grafo.py](esteira/workflow/grafo.py)):
+
+```python
+(planejar, (*provisionar, aprovacao)),
+```
+
+`pedir_aprovacao` só termina quando chega a resposta do gestor. Se for
+`{"aprovado": true}`, os sensíveis são criados; se for `false`, o pedido
+conclui sem eles e sem erro. Como a aprovação é um ramo irmão dos quatro
+provisionamentos, a pausa não segura o resto: quando a pendência aparece, os
+acessos comuns já existem. A pendência traz o gestor do time, que vem do
+diretório pelo MCP.
+
+A pausa fica gravada nas sessões do ADK em SQLite
+(`var/esteira-sessoes-adk.db`), então sobrevive a um reinício da API. Se a
+mesma resposta chegar duas vezes, `PedidoService.responder`
+([esteira/servicos/pedidos.py](esteira/servicos/pedidos.py)) devolve `409`,
+porque só aceita o id da pendência que está aberta e a fecha antes de
+retomar o fluxo.
 
 ### 3. Cada acesso acontece uma vez só
 
-- **Onde:** [esteira/integracoes/sistemas.py](esteira/integracoes/sistemas.py), em `Transporte.reconciliar` e nas classes `Email`, `Github`, `Chat` e `Nuvem`.
-- **Como:** cada operação é uma reconciliação que **lê antes de escrever**, e a retentativa (`Transporte.com_retentativa`: 5 tentativas, backoff exponencial de 0,5 s até 8 s, só para 5xx e erros de rede) repete a operação inteira, leitura incluída.
+Os clientes dos sistemas ficam em
+[esteira/integracoes/sistemas.py](esteira/integracoes/sistemas.py). Toda
+operação passa por `Transporte.reconciliar`, que lê o estado do sistema antes
+de escrever e só escreve se ainda for preciso:
 
-  ```python
-  async def operacao(tentativa: int) -> Resultado:
-      nonlocal escreveu
-      if await presente(tentativa) == desejado:
-          ...  # estado já alcançado: não escreve de novo
-      escreveu = True
-      await aplicar(tentativa)
-  ```
+```python
+if await presente(tentativa) == desejado:
+    ...  # já está como deveria: não escreve de novo
+escreveu = True
+await aplicar(tentativa)
+```
 
-- **Por sistema:**
-  - **Nuvem**, que não tem idempotência: lista as atribuições da pessoa antes de cada tentativa. Quando o `POST` grava e responde `504`, a tentativa seguinte encontra o papel e não escreve de novo.
-  - **Chat:** lê os membros do canal e ainda manda `Idempotency-Key` determinística (`pedido:canal:email`).
-  - **E-mail:** lista as contas, e `409` ou `404` contam como estado alcançado.
-  - **GitHub:** já é idempotente, e mesmo assim lê antes.
-- **Por que não depende do modelo:** o modelo não participa de nenhuma chamada aos sistemas. A idempotência vem da leitura antes da escrita, nunca de "criar e limpar depois".
-- **Nada é criado antes da hora:** o grafo só chega aos provisionadores pela rota `admissao` de `conferir_pedido`, depois de todas as perguntas ao RH respondidas.
+Quando dá erro (5xx ou falha de rede), `Transporte.com_retentativa` repete a
+operação inteira, com a leitura incluída: até cinco tentativas, esperando de
+0,5 s a 8 s entre elas. É isso que resolve o caso mais chato, o da nuvem, que
+não tem chave de idempotência e às vezes grava e responde `504`. Na tentativa
+seguinte, a leitura encontra o papel já atribuído e não cria outro. No chat,
+além de ler antes, mando uma `Idempotency-Key` fixa por pedido, canal e
+e-mail. No e-mail, `409` e `404` contam como "já está certo". O GitHub já é
+idempotente, mas também passa pela leitura.
+
+Nada disso envolve o modelo. E nada é criado antes da hora: o grafo só chega
+aos provisionamentos pela rota `admissao`, depois que todas as perguntas ao
+RH foram respondidas.
 
 ### 4. Os quatro sistemas em paralelo
 
-- **Onde:** em `criar_workflow` ([esteira/workflow/grafo.py](esteira/workflow/grafo.py)).
+O paralelismo está no próprio grafo
+([esteira/workflow/grafo.py](esteira/workflow/grafo.py)):
 
-  ```python
-  (planejar, (*provisionar, aprovacao)),
-  ((*provisionar, sensiveis), JoinNode(name="juntar_admissao"), concluir),
-  ```
+```python
+(planejar, (*provisionar, aprovacao)),
+((*provisionar, sensiveis), JoinNode(name="juntar_admissao"), concluir),
+```
 
-- **Como:**
-  - A tupla é o *fan-out* do ADK: cada nó vira um ramo, e os ramos são agendados juntos como tarefas `asyncio`.
-  - O `JoinNode` só dispara quando **todos** os predecessores concluem.
-  - O desligamento usa o mesmo padrão: `{"desligamento": revogar}` (a tupla dos quatro nós `revogar_*`) seguido de `juntar_desligamento`.
-  - No `GET /admin/registro`, as escritas de sistemas diferentes aparecem com intervalos sobrepostos.
-- **Por que não depende do modelo:** é a estrutura estática do grafo.
+A tupla é o *fan-out* do ADK: cada nó dela vira um ramo, e os ramos rodam ao
+mesmo tempo. O `JoinNode` só segue quando todos terminam. O desligamento usa
+o mesmo padrão, com a rota `"desligamento": revogar` e o
+`juntar_desligamento`. Dá para conferir no `GET /admin/registro` dos
+sistemas: as chamadas a sistemas diferentes aparecem com horários que se
+sobrepõem.
 
 ### 5. Desligamento não deixa sobra
 
-- **Onde:** os nós `revogar_{email,github,chat,nuvem}` (gerados de `NosDoWorkflow.revogar`), `ProvisionamentoService.revogar` em [esteira/servicos/provisionamento.py](esteira/servicos/provisionamento.py), `recursos_conhecidos` em [esteira/dominio.py](esteira/dominio.py) e os métodos `remover`/`remover_todos` de [esteira/integracoes/sistemas.py](esteira/integracoes/sistemas.py).
-- **Como:**
-  - A pessoa é conferida no diretório por MCP e o e-mail vem do diretório, não do modelo.
-  - Os nós varrem **todos** os times do GitHub e canais que aparecem em qualquer bloco da política, inclusive os sensíveis, e removem a pessoa onde ela estiver.
-  - Na nuvem, removem **todas** as atribuições do e-mail, inclusive papéis que não estão na política.
-  - Toda remoção usa o e-mail da pessoa, e a lista da nuvem é filtrada de novo por `a["email"] == email`, então ninguém mais é tocado.
-  - Se um sistema está fora do ar, a retentativa da Garantia 3 insiste.
-- **Por que não depende do modelo:** a lista do que revogar vem da política e do estado real dos sistemas.
+A revogação fica em `ProvisionamentoService.revogar`
+([esteira/servicos/provisionamento.py](esteira/servicos/provisionamento.py)),
+chamado por um nó por sistema. A pessoa é conferida no diretório e o e-mail
+vem de lá, não do modelo. No GitHub e no chat, a revogação passa por todos os
+times e canais que aparecem em qualquer bloco da política (a lista sai de
+`recursos_conhecidos`, em [esteira/dominio.py](esteira/dominio.py)),
+incluindo os sensíveis. Na nuvem, remove todas as atribuições daquele e-mail,
+até as que não estão na política.
+
+Ninguém mais é afetado porque toda remoção é feita pelo e-mail da pessoa, e a
+lista da nuvem ainda é filtrada de novo no cliente
+(`a["email"] == email`). Se um sistema estiver fora do ar, a mesma
+retentativa da garantia 3 insiste até conseguir.
 
 ### Trilha de auditoria
 
-- **Onde:** `AuditoriaPlugin` em [esteira/workflow/auditoria.py](esteira/workflow/auditoria.py) (plugin do ADK registrado no `App`) e `TrilhaService.registrador_de_chamadas` ([esteira/servicos/trilha.py](esteira/servicos/trilha.py)), usado pelos clientes dos sistemas. Tudo passa pelo `TrilhaService`, é gravado pelo `TrilhaRepository` em SQLite (`var/esteira.db`, tabela `trilha`) e lido por `GET /pedidos/{id}/trilha`.
-- **Etapas registradas:**
-  - `pedido_recebido`;
-  - `agente_consultou_diretorio`;
-  - `pedido_extraido_pelo_agente`;
-  - `pedido_conferido` (o pedido estruturado);
-  - `pendencia_aberta` (pergunta ao RH ou pedido de aprovação);
-  - `resposta_recebida`;
-  - `decisao_do_gestor`;
-  - `politica_aplicada`;
-  - `chamada_sistema` (cada tentativa, com status e resultado);
-  - `sistema_concluido`;
-  - `pedido_concluido` ou `pedido_falhou`.
+A trilha é montada por um plugin do ADK, o `AuditoriaPlugin`
+([esteira/workflow/auditoria.py](esteira/workflow/auditoria.py)), que
+acompanha a execução e registra:
 
----
+- o texto recebido;
+- as consultas do agente ao diretório;
+- o pedido extraído e o pedido conferido;
+- as pendências abertas e as respostas;
+- a decisão do gestor;
+- a política aplicada;
+- o resultado de cada sistema.
+
+As chamadas HTTP aos sistemas não passam pelo ADK. Quem registra cada
+tentativa, com status e resultado, é o próprio cliente, por meio de
+`TrilhaService.registrador_de_chamadas`
+([esteira/servicos/trilha.py](esteira/servicos/trilha.py)).
+
+Tudo vai para a tabela `trilha` em `var/esteira.db`, então continua lá depois
+de reiniciar a API. A consulta é por `GET /pedidos/{id}/trilha`.
 
 ## Como rodar
 
-### Pré-requisitos
+Você vai precisar de Python 3.12 ou mais novo, do [uv](https://docs.astral.sh/uv/)
+e de uma chave do [Google AI Studio](https://aistudio.google.com/apikey).
 
-- Python 3.12 ou superior e [uv](https://docs.astral.sh/uv/).
-- Uma chave do [Google AI Studio](https://aistudio.google.com/apikey).
+### Configuração
 
-### Variáveis do `.env`
+Copie o arquivo de exemplo e preencha a chave:
 
 ```bash
-cp .env.example .env   # e preencha GOOGLE_API_KEY
+cp .env.example .env
 ```
 
-| Variável | Padrão | Para quê |
+| Variável | Padrão | Para que serve |
 |---|---|---|
 | `GOOGLE_API_KEY` | (obrigatória) | Chave do Google AI Studio |
-| `GOOGLE_GENAI_USE_VERTEXAI` | `FALSE` | Usa o AI Studio, não a Vertex AI |
-| `ESTEIRA_PERFIL` | `validacao` | Qual modelo o agente usa: `validacao` ou `desenvolvimento` |
-| `ESTEIRA_MODELO_VALIDACAO` | `gemini-2.5-flash` | Modelo do perfil `validacao` (o da correção) |
-| `ESTEIRA_MODELO_DESENVOLVIMENTO` | `gemini-2.5-flash-lite` | Modelo do perfil `desenvolvimento`, para não gastar a cota do de validação |
-| `NIMBUS_SISTEMAS_URL` | `http://localhost:8100` | Sistemas simulados |
-| `NIMBUS_DIRETORIO_URL` | `http://localhost:8765/mcp` | Diretório (MCP) |
-| `ESTEIRA_DB` | `var/esteira.db` | SQLite de pedidos e trilha (as sessões do ADK ficam em `var/esteira-sessoes-adk.db`) |
+| `GOOGLE_GENAI_USE_VERTEXAI` | `FALSE` | Usa o AI Studio, e não a Vertex AI |
+| `ESTEIRA_PERFIL` | `validacao` | Escolhe o modelo: `validacao` ou `desenvolvimento` |
+| `ESTEIRA_MODELO_VALIDACAO` | `gemini-2.5-flash` | Modelo usado no perfil `validacao` |
+| `ESTEIRA_MODELO_DESENVOLVIMENTO` | `gemini-2.5-flash-lite` | Modelo usado no perfil `desenvolvimento` |
+| `NIMBUS_SISTEMAS_URL` | `http://localhost:8100` | Endereço dos sistemas simulados |
+| `NIMBUS_DIRETORIO_URL` | `http://localhost:8765/mcp` | Endereço do diretório (MCP) |
+| `ESTEIRA_DB` | `var/esteira.db` | Banco de pedidos e trilha; as sessões do ADK ficam ao lado, em `var/esteira-sessoes-adk.db` |
 
-### Subindo tudo
+### Subindo
 
-A partir da raiz do projeto, em três terminais:
+Na raiz do projeto, abra três terminais:
 
 ```bash
 uv sync
@@ -250,18 +305,19 @@ uv run nimbus-diretorio    # terminal 2: diretório em http://localhost:8765/mcp
 uv run esteira-api         # terminal 3: a API em http://localhost:8000
 ```
 
-Para derrubar tudo, veja [Derrubando tudo](#derrubando-tudo).
+Ao subir, a API mostra qual perfil e qual modelo está usando.
 
-### Exemplo
+### Um exemplo
 
-Admissão com acesso sensível. O pedido para esperando a gestora do time, e os
-acessos comuns já são criados enquanto ela não responde:
+A Beatriz entra no time de Plataforma como sênior, e isso inclui dois acessos
+sensíveis. O pedido para esperando a gestora, mas os acessos comuns já são
+criados nesse meio tempo:
 
 ```bash
 curl -s -X POST localhost:8000/pedidos -H 'content-type: application/json' \
   -d '{"texto": "Admissão da Beatriz Nunes, engenheira de software sênior no time de Plataforma, entra dia 01/04."}'
-# → {"pedido_id": "...", "situacao": "aguardando_resposta",
-#    "pendencia": {"id": "aprovacao-1", "tipo": "aprovacao", "gestor": {"nome": "Sofia Arantes", ...}, ...}, ...}
+# {"pedido_id": "...", "situacao": "aguardando_resposta",
+#  "pendencia": {"id": "aprovacao-1", "tipo": "aprovacao", "gestor": {"nome": "Sofia Arantes", ...}, ...}, ...}
 ```
 
 A gestora recusa:
@@ -271,11 +327,11 @@ curl -s -X POST localhost:8000/pedidos/<pedido_id>/respostas -H 'content-type: a
   -d '{"pendencia_id": "aprovacao-1", "resposta": {"aprovado": false}}'
 ```
 
-`"aprovado": false` recusa **só os acessos sensíveis** da pendência
-(`github: infraestrutura` e `nuvem: deploy-producao`), não o pedido. Pela regra
-de negócio 2, o pedido termina **concluído, sem erro**, com os demais acessos
-criados e sem os sensíveis. A ordem de `criados` pode variar, porque os
-sistemas são atendidos em paralelo:
+A recusa vale só para os acessos sensíveis (`github: infraestrutura` e
+`nuvem: deploy-producao`), não para a admissão. É o que diz a regra de
+negócio 2: o pedido termina concluído, sem erro, com os outros acessos
+criados. A resposta fica assim (a ordem de `criados` pode mudar, porque os
+sistemas são atendidos em paralelo):
 
 ```json
 {
@@ -299,52 +355,24 @@ sistemas são atendidos em paralelo:
 }
 ```
 
-Com `{"aprovado": true}`, o retorno é o mesmo, com `github: infraestrutura` e
-`nuvem: deploy-producao` também em `criados`. A decisão fica registrada na
+Se ela tivesse aprovado, `github: infraestrutura` e `nuvem: deploy-producao`
+também estariam em `criados`. De um jeito ou de outro, a decisão fica na
 trilha:
 
 ```bash
 curl -s localhost:8000/pedidos/<pedido_id>/trilha
-# → [..., {"horario": "...", "etapa": "decisao_do_gestor",
-#          "detalhe": {"no": "pedir_aprovacao", "saida": {"decisao": "recusado", "gestor": {"nome": "Sofia Arantes", ...}, ...}}}, ...]
+# [..., {"horario": "...", "etapa": "decisao_do_gestor",
+#        "detalhe": {"no": "pedir_aprovacao", "saida": {"decisao": "recusado", "gestor": {"nome": "Sofia Arantes", ...}, ...}}}, ...]
 ```
 
-### Derrubando tudo
+### Derrubando
 
-Em cada um dos três terminais, aperte `Ctrl+C`. Derrube primeiro a API e
-depois os serviços da Nimbus:
-
-```bash
-# terminal 3 (esteira-api)        → Ctrl+C
-# terminal 2 (nimbus-diretorio)   → Ctrl+C
-# terminal 1 (nimbus-sistemas)    → Ctrl+C
-```
-
-O que sobrevive a cada parada:
-
-| Processo | O que se perde ao parar | O que fica |
-|---|---|---|
-| `esteira-api` | Nada | Pedidos, pendências e trilha em `var/esteira.db`, e as sessões do ADK em `var/esteira-sessoes-adk.db`. Ao subir de novo com o mesmo comando, os pedidos que esperavam resposta continuam de onde pararam. |
-| `nimbus-sistemas` | **Todo o estado dos sistemas simulados**: contas, membros, canais, papéis, registro de chamadas e falhas configuradas. Tudo vive na memória do processo e volta ao estado inicial ao subir. | Nada |
-| `nimbus-diretorio` | Nada (é somente leitura) | O log `var/diretorio-consultas.log` |
-
-> [!IMPORTANT]
-> Para testar a retomada depois de um reinício (passo 7 do avaliador), pare
-> **só a API**. Se `nimbus-sistemas` também cair, os acessos já criados somem
-> da memória dele, e o verificador acusa o que estiver faltando.
-
-Se os terminais foram fechados e algum processo ficou preso na porta,
-confira o que está em cada uma e só então envie o mesmo sinal do `Ctrl+C`:
-
-```bash
-fuser -v 8000/tcp 8100/tcp 8765/tcp      # mostra quem está em cada porta
-fuser -k -INT 8000/tcp 8100/tcp 8765/tcp # envia SIGINT (igual ao Ctrl+C)
-```
+Aperte `Ctrl+C` em cada um dos três terminais, começando pela API.
 
 ### Começando do zero
 
-Com a API parada, apague os bancos da esteira e devolva os sistemas ao
-estado inicial (com `nimbus-sistemas` no ar):
+Com a API parada e o `nimbus-sistemas` no ar, apague os bancos da esteira e
+devolva os sistemas ao estado inicial:
 
 ```bash
 rm -f var/esteira*.db*

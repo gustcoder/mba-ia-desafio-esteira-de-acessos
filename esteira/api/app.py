@@ -92,5 +92,5 @@ def criar_app(servico: PedidoService | None = None) -> FastAPI:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    print(f"Esteira de acessos em http://localhost:{config.API_PORTA}")
+    print(f"Esteira de acessos em http://localhost:{config.API_PORTA} (perfil {config.PERFIL}, modelo {config.MODELO})")
     uvicorn.run(criar_app(), host=config.API_HOST, port=config.API_PORTA)

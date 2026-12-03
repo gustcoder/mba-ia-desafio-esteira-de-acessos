@@ -22,7 +22,7 @@ dev = [
 nimbus-sistemas = "nimbus.sistemas:main"
 nimbus-diretorio = "nimbus.diretorio_mcp:main"
 nimbus-verificar = "nimbus.verificar:main"
-esteira-api = "esteira.api:main"
+esteira-api = "esteira.api.app:main"
 
 [build-system]
 requires = ["uv_build"]

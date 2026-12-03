@@ -4,7 +4,7 @@ O agente só *interpreta*: transforma o texto livre em tipo, pessoa, time,
 cargo e nível, usando as ferramentas MCP do diretório para chegar aos ids
 oficiais ("engenheira de software plena" → `engenheiro-de-software`/`pleno`).
 Ele não escolhe acesso nenhum, e o que ele devolve ainda é conferido por
-código no nó `conferir_pedido` do workflow, também pelo MCP.
+código, também pelo MCP, em `esteira/servicos/conferencia.py`.
 """
 
 from typing import Literal
@@ -13,13 +13,17 @@ from google.adk.agents import LlmAgent
 from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from esteira import config
+from esteira.dominio import DadosPedido
 
 
-class PedidoExtraido(BaseModel):
-    """Saída estruturada do agente. Campo ausente no texto fica nulo."""
+class PedidoExtraido(DadosPedido):
+    """Saída estruturada do agente: os campos de `DadosPedido`, descritos para o modelo.
+
+    Campo ausente no texto fica nulo.
+    """
 
     tipo: Literal["admissao", "desligamento"] | None = Field(
         default=None, description="admissao ou desligamento; nulo se o texto não deixar claro"
